@@ -1,0 +1,207 @@
+#include <Wire.h>
+#include <Adafruit_BNO08x.h>
+
+// ===== Pins (your map) =====
+const int IN1 = 6;   // Left forward
+const int IN2 = 5;   // Left reverse  (your straight "forward" used IN2)
+const int IN3 = 4;   // Right reverse
+const int IN4 = 3;   // Right forward (your straight "forward" used IN4)
+
+// ===== IMU =====
+Adafruit_BNO08x bno08x;
+sh2_SensorValue sensorValue;
+
+const uint8_t ADDR_A = 0x4B;   // ADR high
+const uint8_t ADDR_B = 0x4A;   // ADR low
+bool imuOK = false;
+uint8_t imuAddr = 0;
+
+const float loopDT = 0.020f;   // 20 ms report period
+
+// ===== PD & limits (spin-in-place) =====
+const float Kp     = 0.8f;
+const float Kd     = 0.1f;
+const int   maxPWM = 100;
+const int   minPWM = 40;
+const float rateAlpha = 0.8f;      // EMA for rate when magnitude grows
+const float rateMax   = 300.0f;    // deg/s clamp
+const float ANG_DB    = 3.0f;      // stop if within ±3°
+
+float filteredRate = 0.0f;
+float yawTarget = 0.0f;   // deg
+float lastYaw   = 0.0f;   // deg
+
+// timing
+unsigned long prevMicros = 0;
+
+// ---------- helpers ----------
+float yawFromQuatDeg(float qw, float qx, float qy, float qz) {
+  float siny = 2.0f * (qw*qz + qx*qy);
+  float cosy = 1.0f - 2.0f * (qy*qy + qz*qz);
+  float y = atan2f(siny, cosy) * 180.0f / PI;
+  if (y > 180.0f)  y -= 360.0f;
+  if (y < -180.0f) y += 360.0f;
+  return y;
+}
+
+void stopMotors() {
+  analogWrite(IN1, 0); analogWrite(IN2, 0);
+  analogWrite(IN3, 0); analogWrite(IN4, 0);
+}
+
+// +pwm spins RIGHT (left fwd, right rev); -pwm spins LEFT
+void driveSpin(float ctlPWM) {
+  int pwm = constrain((int)round(fabsf(ctlPWM)), 0, maxPWM);
+  if (ctlPWM > 0) {
+    // right spin
+    analogWrite(IN1, 0);
+    analogWrite(IN2, pwm);   // left forward (your mapping)
+    analogWrite(IN3, pwm);   // right reverse
+    analogWrite(IN4, 0);
+  } else if (ctlPWM < 0) {
+    // left spin
+    analogWrite(IN1, pwm);   // left reverse
+    analogWrite(IN2, 0);
+    analogWrite(IN3, 0);
+    analogWrite(IN4, pwm);   // right forward (your mapping)
+  } else {
+    stopMotors();
+  }
+}
+
+bool tryInitIMU(uint8_t addr) {
+  if (!bno08x.begin_I2C(addr, &Wire)) return false;
+  bno08x.enableReport(SH2_ROTATION_VECTOR, (int)(loopDT*1000));
+  return true;
+}
+
+void motorSelfTest() {
+  Serial.println("Motor self-test: FWD spin right/left then stop.");
+  // brief right spin
+  for (int t=0; t<10; ++t) { driveSpin(+120); delay(50); }
+  stopMotors(); delay(200);
+  // brief left spin
+  for (int t=0; t<10; ++t) { driveSpin(-120); delay(50); }
+  stopMotors(); delay(200);
+  Serial.println("Self-test done. Staying idle.");
+}
+
+void setup() {
+  Serial.begin(115200);
+  while (!Serial) {}
+  Serial.println("\n=== Micromouse Heading-Hold (diag build) ===");
+
+  pinMode(IN1, OUTPUT); pinMode(IN2, OUTPUT);
+  pinMode(IN3, OUTPUT); pinMode(IN4, OUTPUT);
+  stopMotors();
+
+  Wire.begin(/*SDA=*/9, /*SCL=*/8);
+  Wire.setClock(400000);
+  Serial.println("I2C on SDA=9 SCL=8 @400k");
+
+  // Try both addresses
+  if (tryInitIMU(ADDR_A)) { imuOK = true; imuAddr = ADDR_A; }
+  else if (tryInitIMU(ADDR_B)) { imuOK = true; imuAddr = ADDR_B; }
+
+  if (!imuOK) {
+    Serial.println("IMU NOT detected at 0x4B or 0x4A. Running motor self-test and then idle.");
+    motorSelfTest();
+    return;
+  }
+
+  Serial.print("IMU detected at 0x"); Serial.println(imuAddr, HEX);
+
+  // Wait (max 1 s) for first quaternion, set target
+  unsigned long tEnd = millis() + 1000;
+  bool got = false;
+  while (millis() < tEnd && !got) {
+    if (bno08x.getSensorEvent(&sensorValue) &&
+        sensorValue.sensorId == SH2_ROTATION_VECTOR) {
+      float qw = sensorValue.un.rotationVector.real;
+      float qx = sensorValue.un.rotationVector.i;
+      float qy = sensorValue.un.rotationVector.j;
+      float qz = sensorValue.un.rotationVector.k;
+      lastYaw  = yawFromQuatDeg(qw,qx,qy,qz);
+      yawTarget = lastYaw;
+      got = true;
+    }
+  }
+  if (!got) {
+    Serial.println("No quaternion within 1 s. Self-test then idle.");
+    motorSelfTest();
+    return;
+  }
+
+  prevMicros = micros();
+  Serial.print("Yaw target set to "); Serial.print(yawTarget, 2); Serial.println(" deg");
+  Serial.println("Holding heading (spin-in-place).");
+}
+
+void loop() {
+  if (!imuOK) { stopMotors(); delay(50); return; }
+
+  if (!bno08x.getSensorEvent(&sensorValue)) return;
+  if (sensorValue.sensorId != SH2_ROTATION_VECTOR) return;
+
+  unsigned long now = micros();
+  float dt = (now - prevMicros) * 1e-6f;
+  prevMicros = now;
+  if (dt <= 0.0f) dt = 1e-3f;
+
+  float qw = sensorValue.un.rotationVector.real;
+  float qx = sensorValue.un.rotationVector.i;
+  float qy = sensorValue.un.rotationVector.j;
+  float qz = sensorValue.un.rotationVector.k;
+
+  float yaw = yawFromQuatDeg(qw,qx,qy,qz);
+
+  float dYaw = yaw - lastYaw;
+  if (dYaw > 180.0f) dYaw -= 360.0f;
+  else if (dYaw < -180.0f) dYaw += 360.0f;
+  lastYaw = yaw;
+
+  float rawRate = dYaw / dt;                 // deg/s
+  if (fabsf(rawRate) < fabsf(filteredRate))  // EMA when magnitude grows
+    filteredRate = rawRate;
+  else
+    filteredRate = rateAlpha*filteredRate + (1.0f-rateAlpha)*rawRate;
+
+  filteredRate = constrain(filteredRate, -rateMax, rateMax);
+
+  float err = yawTarget - yaw;               // wrap to [-180, 180]
+  if (err > 180.0f) err -= 360.0f;
+  if (err < -180.0f) err += 360.0f;
+
+  // stop if aligned
+  if (fabsf(err) <= ANG_DB) {
+    stopMotors();
+    // debug every ~200ms
+    static unsigned long t0=0; if (millis()-t0>200){ t0=millis();
+      Serial.print("Aligned. Yaw="); Serial.print(yaw,1);
+      Serial.print(" err="); Serial.println(err,1);
+    }
+    return;
+  }
+
+  float u = Kp*err - Kd*filteredRate;
+
+  // cancel if P and D fight grossly
+  if ((u>0 && err<0) || (u<0 && err>0)) u = 0;
+
+  float mag = fabsf(u);
+  if (mag > maxPWM) mag = maxPWM;
+
+  float cmd = 0;
+  if (u > 0) cmd =  minPWM + (mag * (maxPWM - minPWM) / maxPWM);
+  else if (u < 0) cmd = -minPWM - (mag * (maxPWM - minPWM) / maxPWM);
+
+  driveSpin(cmd);
+
+  // debug
+  static unsigned long tdbg=0; if (millis()-tdbg>100){ tdbg=millis();
+    Serial.print("Yaw="); Serial.print(yaw,1);
+    Serial.print(" err="); Serial.print(err,1);
+    Serial.print(" rate="); Serial.print(filteredRate,1);
+    Serial.print(" cmd="); Serial.println((int)cmd);
+  }
+}
